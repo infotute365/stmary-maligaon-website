@@ -14,6 +14,7 @@ import { resolveUploadPath } from '../src/server/config/localStorage.js'
 import { prepareImage, validateDocument } from '../src/server/middleware/upload.js'
 import { serveUpload } from '../src/server/security/serveUpload.js'
 import { handleApiRequest } from '../app/api/[...path]/route.js'
+import Gallery from '../src/server/models/Gallery.js'
 import { seedAdmin } from '../scripts/seedAdmin.js'
 import Admin from '../src/server/models/Admin.js'
 import RateLimit from '../src/server/models/RateLimit.js'
@@ -150,8 +151,57 @@ test('isolated MongoDB integration: seed, auth, all seven resource CRUD flows an
       assert.equal((await call('GET', `${resource}/all`)).status, 401)
       assert.equal((await call('GET', `${resource}/all`, null, token)).status, 200)
       assert.equal((await call('GET', resource)).status, 200)
-      assert.equal((await call('PUT', `${resource}/${record._id}`, { isActive: false }, token)).status, 200)
+      response = await call('PUT', `${resource}/${record._id}`, { isActive: false }, token)
+      assert.equal(response.status, 200)
       assert.equal((await call('GET', `${resource}/${record._id}`)).status, 404)
+      if (resource === 'gallery') {
+        const metadataUpdated = await data(response)
+        assert.equal(metadataUpdated.images[0].url, record.images[0].url, 'Metadata-only edits retain existing gallery photos')
+        assert.ok(metadataUpdated.images[0].size > 0 && metadataUpdated.images[0].size < 1_000_000)
+        const imageName = path.basename(metadataUpdated.images[0].url)
+        const servedImage = await serveUpload(
+          new Request(origin),
+          { params: Promise.resolve({ path: ['images', imageName] }) },
+        )
+        assert.equal(servedImage.headers.get('content-type'), 'image/webp')
+        assert.equal(Number(servedImage.headers.get('content-length')), metadataUpdated.images[0].size)
+
+        const replacement = new FormData()
+        replacement.append('eventName', 'Replacement Event')
+        replacement.append('images', new Blob([png], { type: 'image/png' }), 'replacement.png')
+        response = await call('PUT', `${resource}/${record._id}`, replacement, token)
+        assert.equal(response.status, 200)
+        const replaced = await data(response)
+        assert.notEqual(replaced.images[0].url, metadataUpdated.images[0].url)
+        assert.ok(replaced.images[0].size > 0 && replaced.images[0].size < 1_000_000)
+        const replacedFile = replaced.images[0].url.replace(/^\/uploads\//, '')
+        assert.ok((await readFile(resolveUploadPath(replacedFile))).length)
+        await assert.rejects(readFile(resolveUploadPath(oldFile)), { code: 'ENOENT' })
+
+        const filesBeforeFailure = await readdir(resolveUploadPath('images'))
+        const badBatch = new FormData()
+        badBatch.append('eventName', 'Failed Replacement')
+        badBatch.append('images', new Blob([png], { type: 'image/png' }), 'valid.png')
+        badBatch.append('images', new Blob(['<svg></svg>'], { type: 'image/png' }), 'corrupt.png')
+        assert.equal((await call('PUT', `${resource}/${record._id}`, badBatch, token)).status, 400)
+        assert.deepEqual(await readdir(resolveUploadPath('images')), filesBeforeFailure)
+        assert.ok((await readFile(resolveUploadPath(replacedFile))).length, 'Failed replacement preserves the previous photo')
+
+        const originalUpdate = Gallery.findByIdAndUpdate
+        let failedDatabaseUpdate
+        try {
+          Gallery.findByIdAndUpdate = async () => { throw new Error('injected gallery database failure') }
+          const databaseFailure = new FormData()
+          databaseFailure.append('eventName', 'Database Failure')
+          databaseFailure.append('images', new Blob([png], { type: 'image/png' }), 'database-failure.png')
+          failedDatabaseUpdate = await call('PUT', `${resource}/${record._id}`, databaseFailure, token)
+        } finally {
+          Gallery.findByIdAndUpdate = originalUpdate
+        }
+        assert.equal(failedDatabaseUpdate.status, 500)
+        assert.deepEqual(await readdir(resolveUploadPath('images')), filesBeforeFailure)
+        assert.ok((await readFile(resolveUploadPath(replacedFile))).length, 'Database failure preserves the previous photo')
+      }
       if (resource === 'staff') {
         const failed = new FormData(); failed.append('name', ''); failed.append('image', new Blob([png], { type: 'image/png' }), 'new.png')
         const filesBefore = await readdir(resolveUploadPath('images'))

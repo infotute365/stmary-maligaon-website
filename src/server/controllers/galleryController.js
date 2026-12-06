@@ -13,6 +13,7 @@ export const createGallery = async (req, res) => {
         return {
           url: `/uploads/images/${file.filename}`,
           caption: "",
+          size: file.size,
         };
       });
     }
@@ -92,6 +93,7 @@ export const updateGallery = async (req, res) => {
         return {
           url: `/uploads/images/${file.filename}`,
           caption: "",
+          size: file.size,
         };
       });
     }

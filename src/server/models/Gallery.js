@@ -5,7 +5,8 @@ const gallerySchema = new mongoose.Schema({
   description: { type: String, trim: true },
   images: [{
     url: String,
-    caption: String
+    caption: String,
+    size: { type: Number, min: 1, max: 999999 }
   }],
   date: { type: Date, default: Date.now },
   isActive: { type: Boolean, default: true }

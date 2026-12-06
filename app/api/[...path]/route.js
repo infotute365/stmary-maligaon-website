@@ -5,7 +5,9 @@ import connectDB from '@/server/config/database.js'
 import { writeLocalUpload } from '@/server/config/localStorage.js'
 import { protect } from '@/server/middleware/auth.js'
 import { prepareImage, validateDocument, cleanupUploads } from '@/server/middleware/upload.js'
+import { prepareGalleryImage } from '@/server/middleware/galleryImage.js'
 import { requestMetadata, boundedBody, validateFlatBody } from '@/server/security/request.js'
+import { cleanupGalleryTemp, parseGalleryMultipart } from '@/server/security/galleryMultipart.js'
 import { isTrustedRequest } from '@/server/middleware/csrf.js'
 import { consumeLimit, clientKey } from '@/server/security/rateLimit.js'
 import { badRequest } from '@/server/security/errors.js'
@@ -133,6 +135,34 @@ async function parseRequest(request, pathParts, req, route) {
   const contentType = request.headers.get('content-type') || ''
   const multipart = contentType.includes('multipart/form-data')
   if (multipart && !route.upload) throw badRequest('This route does not accept files')
+  if (multipart && route.upload === 'gallery-images') {
+    const form = await parseGalleryMultipart(request)
+    req.galleryTempDir = form.tempDir
+    req.body = form.body
+    const files = []
+    for (const source of form.files) {
+      const { buffer, mimetype, extension } = await prepareGalleryImage(source.path, source.mimetype)
+      const filename = `${uuidv4()}${extension}`
+      const storedPath = `images/${filename}`
+      await writeLocalUpload(storedPath, buffer, {
+        flag: 'wx',
+        mode: 0o600,
+        onCreated: () => req.newUploads.push(storedPath),
+      })
+      files.push({
+        fieldname: 'images',
+        originalname: source.originalname,
+        encoding: '7bit',
+        mimetype,
+        destination: 'images',
+        filename,
+        path: '',
+        size: buffer.length,
+      })
+    }
+    req.files = files
+    return req
+  }
   if (multipart) {
     const buffer = await boundedBody(request, (route.disclosureWrite ? 11 : 21) * 1024 * 1024)
     let form
@@ -276,8 +306,8 @@ function matchRoute(method, parts) {
     if (method === 'GET' && first === 'all') return { handler: getAllGalleries, auth: true }
     if (method === 'GET' && !first) return { handler: getGalleries }
     if (method === 'GET' && first) return { handler: getGalleryById, params: { id: first } }
-    if (method === 'POST' && !first) return { handler: createGallery, auth: true, upload: 'images' }
-    if (method === 'PUT' && first) return { handler: updateGallery, auth: true, upload: 'images', params: { id: first } }
+    if (method === 'POST' && !first) return { handler: createGallery, auth: true, upload: 'gallery-images' }
+    if (method === 'PUT' && first) return { handler: updateGallery, auth: true, upload: 'gallery-images', params: { id: first } }
     if (method === 'DELETE' && first) return { handler: deleteGallery, auth: true, params: { id: first } }
     if (method === 'PATCH' && first && second === 'toggle') return { handler: toggleGalleryStatus, auth: true, params: { id: first } }
   }
@@ -303,7 +333,7 @@ function toNextResponse(state) {
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
-export const maxDuration = 60
+export const maxDuration = 600
 
 export async function handleApiRequest(request, context) {
   let req
@@ -353,6 +383,7 @@ export async function handleApiRequest(request, context) {
     return NextResponse.json({ success: false, message: status === 500 ? 'Service temporarily unavailable. Please try again.' : error.message }, { status, headers: { 'Cache-Control': 'no-store' } })
   } finally {
     if (req && !committed) await cleanupUploads(req.newUploads)
+    if (req) await cleanupGalleryTemp(req.galleryTempDir)
   }
 }
 
